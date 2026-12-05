@@ -1,0 +1,58 @@
+name: isolated-api-contract
+on:
+  pull_request:
+    paths: ['api/**', 'qa/**', '.github/workflows/api-contract.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NETWORK_QA_ISOLATED: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install fixed QA tools
+        run: |
+          python3 -m venv .venv-qa
+          .venv-qa/bin/pip install -r qa/requirements.txt
+          rustup toolchain install 1.93.1 --profile minimal
+          curl -fsSLo /tmp/kind -L https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  /tmp/kind" | sha256sum -c -
+          chmod +x /tmp/kind
+      - name: Verify schema and offline documentation integrity
+        run: .venv-qa/bin/python qa/check_api_assets.py
+      - name: Start disposable Kubernetes and native API
+        run: |
+          /tmp/kind create cluster --name network-api-qa --wait 120s
+          .venv-qa/bin/python qa/ci_fixture.py --private-dir /tmp/network-api-qa-private
+          cargo +1.93.1 test --locked --manifest-path api/publicedge-management/Cargo.toml
+          cargo +1.93.1 build --locked --manifest-path api/publicedge-management/Cargo.toml
+          .venv-qa/bin/python qa/start_ci_api.py --private-dir /tmp/network-api-qa-private
+      - name: Positive lifecycle and generated contract coverage
+        run: |
+          target_uid=$(python3 -c 'import json; print(json.load(open("/tmp/network-api-qa-private/fixture.json"))["targetUID"])')
+          .venv-qa/bin/python qa/lifecycle.py --url http://127.0.0.1:18480 --expected-target-uid "$target_uid" --token-file /tmp/network-api-qa-private/operator.token --reader-token-file /tmp/network-api-qa-private/reader.token --output qa-report/lifecycle
+          .venv-qa/bin/python qa/run_contract.py --url http://127.0.0.1:18480 --expected-target-uid "$target_uid" --token-file /tmp/network-api-qa-private/operator.token --seconds 30 --report-dir qa-report/generated
+      - name: Record separate operation, action, status and field coverage
+        if: always()
+        run: |
+          if test -f qa-report/lifecycle/action-coverage.json; then
+            .venv-qa/bin/python qa/coverage.py --lifecycle qa-report/lifecycle --generated qa-report/generated --output qa-report/coverage.json
+          fi
+      - name: Redact synthetic credentials from reports
+        if: always()
+        run: python3 qa/redact_reports.py --private-dir /tmp/network-api-qa-private --reports qa-report
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: isolated-api-contract
+          path: qa-report
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Remove temporary identity and cluster
+        if: always()
+        run: |
+          rm -rf /tmp/network-api-qa-private
+          /tmp/kind delete cluster --name network-api-qa || true

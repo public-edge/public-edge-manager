@@ -9,3 +9,9 @@ build/
 
 # Native CLI build outputs
 cli/edgectl/target/
+
+# Isolated API QA and native management API build outputs
+api/**/target/
+.schemathesis/
+qa-report/
+.venv-qa/

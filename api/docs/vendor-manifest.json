@@ -1,0 +1,11 @@
+{
+  "package": "@scalar/api-reference",
+  "version": "1.87.0",
+  "source": "https://registry.npmjs.org/@scalar/api-reference/-/api-reference-1.87.0.tgz",
+  "npmIntegrity": "sha512-nJCqFZI/tP3zkcfLeBOikyMzrYsOSg4Ra17bfqM5anHRE61HjsnEWcyonSon9doyZ1ML0RxcdEMiGV1SaclLXw==",
+  "files": {
+    "index.html": "e2b2e47cec2b3e5caf9fab31e456dc0bda65077e311296d977184074d443d2de",
+    "scalar-1.87.0.js": "3741576b93012c57dea6454651bd9f008ef015ff1ffa899d25c86060898b5502",
+    "SCALAR-LICENSE": "380cd0a6ad700e1f821f2a509f0dd9ff835041cee2d43daf5dedc1adb2bcc620"
+  }
+}

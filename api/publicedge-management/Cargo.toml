@@ -1,0 +1,20 @@
+[package]
+name = "publicedge-management"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[[bin]]
+name = "publicedge-api"
+path = "src/server.rs"
+
+[[bin]]
+name = "edgectl-http"
+path = "src/client.rs"

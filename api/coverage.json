@@ -1,0 +1,15 @@
+{
+  "version": "0.1.0-validation",
+  "sourceOfTruth": "api/openapi.yaml",
+  "runtime": "native Rust HTTP product API with direct Kubernetes TLS adapter",
+  "operations": {
+    "statusRead": {"status":"partial","implemented":"product runtime intent and persistence snapshot","pending":"legacy PublicEdge/Gateway health domain summaries"},
+    "doctorRead": {"status":"partial","implemented":"persisted runtime validation, no-write diagnostics, explicit consumer not_run","pending":"legacy observation-age and protocol/transport diagnostics"},
+    "runtimeExport": {"status":"implemented"},
+    "planCreate": {"status":"implemented","actions":["model.set","model.unset","service.register","service.delete","service.reset","route.set","route.delete","runtime.restore","runtime.reset"]},
+    "operationExecute": {"status":"implemented","conditions":["planDigest","If-Match","Idempotency-Key","targetUID","resourceVersion","role","subject"]},
+    "operationGet": {"status":"implemented","restartPersistence":"receipt annotation atomic with runtime patch"}
+  },
+  "notImplemented": ["controller/authority consumer acknowledgement and DNS verification","multi-tenant/OIDC audience validation","import of legacy kubectl-native backup schema","automatic migration of existing installations to this API","public image/release distribution"],
+  "limitations": {"planTTLSeconds":120,"planCapacity":128,"planCacheBytes":8388608,"bodyBytes":1048576,"idempotencyRetentionSeconds":86400,"idempotencyCapacity":128,"idempotencyBytes":65536,"receiptGC":"only expired entries pruned atomically on a later successful write"}
+}
