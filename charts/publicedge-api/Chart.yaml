@@ -1,0 +1,6 @@
+apiVersion: v2
+name: publicedge-api
+version: 0.1.0-candidate.1
+appVersion: 0.1.0-candidate.1
+description: Independent native Rust management API with customer TLS and scoped identity
+type: application

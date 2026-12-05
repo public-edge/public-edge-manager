@@ -2,10 +2,12 @@
 """Cluster-local operator CLI for PublicEdge runtime intent and status."""
 
 import argparse
+import datetime
 import json
 import os
 import re
 import ssl
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -47,6 +49,8 @@ def load_runtime():
 def save_runtime(obj, document):
     payload = {"metadata": {"resourceVersion": obj["metadata"]["resourceVersion"]},
                "data": {"runtime.json": json.dumps(document, sort_keys=True, separators=(",", ":"))}}
+    if obj["metadata"].get("uid"):
+        payload["metadata"]["uid"] = obj["metadata"]["uid"]
     api(f"/api/v1/namespaces/{NAMESPACE}/configmaps/{CONFIGMAP}", "PATCH", payload)
 
 
@@ -61,6 +65,8 @@ MODEL_KEYS = {"capacityWeight", "localAreaBonus", "priorityWeight", "latencyDivi
 
 
 def dns_name(value):
+    if not isinstance(value, str):
+        raise ValueError("expected a valid DNS hostname")
     name = value.rstrip(".").lower()
     if len(name) > 253 or not name or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in name.split(".")):
         raise ValueError("expected a valid DNS hostname")
@@ -69,7 +75,7 @@ def dns_name(value):
 
 def validate(args):
     """Reject invalid operational intent before fetching or changing cluster state."""
-    if args.command in ("service-register", "service-delete"):
+    if args.command in ("service-register", "service-delete", "service-reset"):
         dns_name(args.domain)
     if args.command == "service-register":
         if not args.service.strip() or not args.service_class.strip():
@@ -109,6 +115,8 @@ def mutate(args):
         document["services"][f"{args.domain.rstrip('.').lower()}."] = definition
     elif args.command == "service-delete":
         document["services"][f"{args.domain.rstrip('.').lower()}."] = None
+    elif args.command == "service-reset":
+        document["services"].pop(f"{args.domain.rstrip('.').lower()}.", None)
     elif args.command == "model-set":
         document["model"][args.key] = json_value(args.value)
     elif args.command == "model-unset":
@@ -121,8 +129,14 @@ def mutate(args):
     print(json.dumps(document, indent=2, sort_keys=True))
 
 
-def status(_args):
-    _, runtime = load_runtime()
+def target(obj):
+    metadata = obj.get("metadata", {})
+    return {"namespace": NAMESPACE, "configMap": CONFIGMAP,
+            "uid": metadata.get("uid"), "resourceVersion": metadata.get("resourceVersion")}
+
+
+def status_document():
+    obj, runtime = load_runtime()
     edges = api(f"/apis/{API_GROUP}/v1alpha1/publicedges").get("items", [])
     gateway_path = "/apis/gateway.networking.k8s.io/v1/gateways"
     if GATEWAY_NAMESPACE:
@@ -136,6 +150,7 @@ def status(_args):
         gateways = []
         unavailable.append("gateway.networking.k8s.io/v1/gateways")
     output = {
+        "target": target(obj),
         "runtime": runtime,
         "unavailableResources": unavailable,
         "edges": [{"name": item["metadata"]["name"], "spec": item.get("spec", {}),
@@ -145,7 +160,119 @@ def status(_args):
                       "conditions": item.get("status", {}).get("conditions", [])} for item in gateways
                      if item.get("metadata", {}).get("labels", {}).get("networking.re8ch.com/public-edge-gateway") == "true"],
     }
+    return output
+
+
+def status(_args):
+    print(json.dumps(status_document(), indent=2, sort_keys=True))
+
+
+def doctor(args):
+    if not 1 <= args.max_age_seconds <= 3600:
+        raise ValueError("max-age-seconds must be between 1 and 3600")
+    output = status_document()
+    diagnostics = []
+    for edge in output["edges"]:
+        observed = edge["status"].get("observedAt")
+        age = None
+        try:
+            date = datetime.datetime.fromisoformat(observed.replace("Z", "+00:00"))
+            if date.tzinfo is not None:
+                age = time.time() - date.timestamp()
+        except (AttributeError, ValueError, TypeError):
+            pass
+        observation = "Missing" if age is None else ("ClockSkew" if age < -5 else ("Stale" if age > args.max_age_seconds else "Fresh"))
+        diagnostics.append({"edge": edge["name"], "observation": observation,
+                            "ageSeconds": None if age is None else round(age, 2),
+                            "transport": edge["status"].get("protocolProbes", {}),
+                            "gatewayReachable": edge["status"].get("gatewayPath", {}).get("reachable"),
+                            "services": edge["status"].get("services", {})})
+    output["diagnostics"] = {"maxAgeSeconds": args.max_age_seconds,
+                             "observations": diagnostics, "mutation": False}
     print(json.dumps(output, indent=2, sort_keys=True))
+
+
+BACKUP_SCHEMA = "public-edge.dev/runtime-backup/v1"
+
+
+def validate_document(document):
+    if not isinstance(document, dict) or set(document) != {"services", "model", "routes"}:
+        raise ValueError("backup runtime must contain exactly services, model and routes")
+    if any(not isinstance(value, dict) for value in document.values()):
+        raise ValueError("runtime sections must be objects")
+    json.dumps(document, allow_nan=False)
+    for key, value in document["model"].items():
+        validate(argparse.Namespace(command="model-set", key=key, value=json.dumps(value)))
+    for domain, definition in document["services"].items():
+        dns_name(domain)
+        if definition is None:
+            continue
+        allowed = {"service", "class", "probePath", "probeHost", "acceptedStatuses"}
+        if not isinstance(definition, dict) or set(definition) - allowed:
+            raise ValueError("unknown service backup fields")
+        if any(not isinstance(definition.get(key, default), str) for key, default in (("service", ""), ("class", "web"), ("probePath", "/"), ("probeHost", ""))):
+            raise ValueError("service backup fields must be strings")
+        statuses = definition.get("acceptedStatuses", [])
+        if not isinstance(statuses, list) or any(type(value) is not int for value in statuses):
+            raise ValueError("acceptedStatuses must contain integer HTTP codes")
+        validate(argparse.Namespace(command="service-register", domain=domain,
+                 service=definition.get("service", ""), service_class=definition.get("class", "web"),
+                 probe_path=definition.get("probePath", "/"), probe_host=definition.get("probeHost", ""),
+                 accepted_statuses=",".join(str(value) for value in statuses)))
+    for service, paths in document["routes"].items():
+        if not isinstance(service, str) or not service.strip() or not isinstance(paths, list):
+            raise ValueError("route backup must map nonempty service names to path lists")
+
+
+def runtime_export(_args):
+    obj, document = load_runtime()
+    validate_document(document)
+    if not target(obj)["uid"]:
+        raise ValueError("ConfigMap UID is required for a recoverable backup")
+    # Export only this runtime ConfigMap's intent, never SA credentials or Secrets.
+    print(json.dumps({"schemaVersion": BACKUP_SCHEMA, "target": target(obj),
+                      "runtime": document}, indent=2, sort_keys=True))
+
+
+def runtime_change(args):
+    if args.command == "runtime-restore":
+        stream = sys.stdin if args.file == "-" else open(args.file, encoding="utf-8")
+        try:
+            body = stream.read(1024 * 1024 + 1)
+        finally:
+            if stream is not sys.stdin:
+                stream.close()
+        if len(body) > 1024 * 1024:
+            raise ValueError("runtime backup exceeds 1 MiB")
+        backup = json.loads(body)
+        if not isinstance(backup, dict) or backup.get("schemaVersion") != BACKUP_SCHEMA:
+            raise ValueError("unsupported runtime backup schema")
+        if not isinstance(backup.get("target"), dict) or not backup["target"].get("uid") or "runtime" not in backup:
+            raise ValueError("backup requires runtime and target identity")
+        desired = backup["runtime"]
+        validate_document(desired)
+        obj = api(f"/api/v1/namespaces/{NAMESPACE}/configmaps/{CONFIGMAP}")
+        identity = target(obj)
+        if any(backup["target"].get(key) != identity[key] for key in ("uid", "namespace", "configMap")):
+            raise ValueError("backup targets another runtime ConfigMap identity")
+    else:
+        obj, document = load_runtime()
+        desired = json.loads(json.dumps(document))
+        for section in (document if args.section == "all" else [args.section]):
+            desired[section] = {}
+        validate_document(desired)
+        identity = target(obj)
+        if args.apply and args.expected_configmap_uid != identity["uid"]:
+            raise ValueError("reset requires the matching preview ConfigMap UID")
+    if args.apply:
+        if not args.expected_resource_version or args.expected_resource_version != identity["resourceVersion"]:
+            raise ValueError("apply requires the matching preview resourceVersion")
+        save_runtime(obj, desired)
+        observed, document = load_runtime()
+        if target(observed)["uid"] != identity["uid"] or document != desired:
+            raise ValueError("runtime mutation readback differs from requested intent")
+    print(json.dumps({"delivery": "applied" if args.apply else "preview", "target": identity,
+                      "desiredRuntime": desired, "functionalVerification": "unverified"}, indent=2, sort_keys=True))
 
 
 def main():
@@ -157,18 +284,36 @@ def main():
     register.add_argument("--probe-path", default="/"); register.add_argument("--accepted-statuses", default="")
     register.add_argument("--probe-host", default="")
     delete = sub.add_parser("service-delete"); delete.add_argument("domain")
+    service_reset = sub.add_parser("service-reset"); service_reset.add_argument("domain")
     model = sub.add_parser("model-set"); model.add_argument("key"); model.add_argument("value")
     unset = sub.add_parser("model-unset"); unset.add_argument("key")
     route = sub.add_parser("route-set"); route.add_argument("service"); route.add_argument("paths", nargs="+")
     route_delete = sub.add_parser("route-delete"); route_delete.add_argument("service")
     sub.add_parser("status")
+    diagnose = sub.add_parser("doctor")
+    diagnose.add_argument("--max-age-seconds", type=int, default=90)
+    sub.add_parser("runtime-export")
+    restore = sub.add_parser("runtime-restore")
+    restore.add_argument("file", help="runtime-export JSON, or - for stdin")
+    reset = sub.add_parser("runtime-reset")
+    reset.add_argument("--section", choices=("services", "model", "routes", "all"), required=True)
+    reset.add_argument("--expected-configmap-uid")
+    for operation in (restore, reset):
+        operation.add_argument("--apply", action="store_true", help="default is read-only preview")
+        operation.add_argument("--expected-resource-version")
     args = parser.parse_args()
     try:
-        status(args) if args.command == "status" else mutate(args)
+        if args.command == "status": status(args)
+        elif args.command == "doctor": doctor(args)
+        elif args.command == "runtime-export": runtime_export(args)
+        elif args.command in ("runtime-restore", "runtime-reset"): runtime_change(args)
+        else: mutate(args)
     except ValueError as exc:
         parser.error(str(exc))
     except urllib.error.HTTPError as exc:
         parser.exit(1, f"edgectl: Kubernetes API returned HTTP {exc.code}; state was not confirmed\n")
+    except OSError as exc:
+        parser.exit(1, f"edgectl: input or API transport failed ({type(exc).__name__}); state was not confirmed\n")
 
 
 if __name__ == "__main__":

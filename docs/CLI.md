@@ -143,3 +143,46 @@ Existing images that do not include the console-script entry point can run the
 same CLI as `python3 -m public_edge_manager.edgectl` inside the CLI pod. New images
 include the `edgectl` command directly. This does not add local kubeconfig support;
 cluster operations still run using the dedicated least-privilege ServiceAccount.
+
+## Runtime recovery and diagnostics
+
+`service-delete DOMAIN` records a tombstone that suppresses a chart-defined
+service. `service-reset DOMAIN` removes the runtime override or tombstone and
+restores that domain's chart definition, if one exists. Explicitly withdrawing
+all chart services keeps the authority running with no service answers, including
+after restart. Zone authority records remain available.
+
+`doctor --max-age-seconds 90` reports observation age independently of transport
+and service health. A fresh observation may report failed transport or a failed
+backend; a stale observation must not be interpreted as current availability.
+
+Export runtime intent to a private file (no Kubernetes Secret or service account
+credential is fetched by this command):
+
+```sh
+umask 077
+$EDGECLI runtime-export > runtime-backup.json
+```
+
+Restore uses a preview followed by an explicit apply against the current UID and
+resourceVersion. With `kubectl exec`, use `-i` and stdin for a backup on the caller's
+machine; a file path is resolved inside the CLI container. The backup target UID,
+namespace and ConfigMap name must match the live object. Supply the preview's
+resourceVersion to `runtime-restore - --apply --expected-resource-version RV`.
+A changed resourceVersion rejects the write; preview again instead of blindly
+retrying. Invalid backup JSON never changes the ConfigMap. Restore can repair a
+malformed current runtime document after validating the backup and object identity.
+
+`runtime-reset --section services|model|routes|all` also defaults to preview.
+Applying requires both `--expected-configmap-uid UID` and
+`--expected-resource-version RV` from the preview. Reset removes overrides;
+resetting services can therefore restore chart defaults rather than withdraw them.
+
+An API write acknowledgment proves persisted intent only. The authority reads a
+projected ConfigMap file, so consumer convergence can follow roughly one to two
+minutes later on the tested K3s cluster. Verify UDP/TCP DNS and discovery results.
+Routes are discovery metadata; these commands do not program Linux routes or BGP.
+Before an upgrade export intent and record its identity; after upgrade read it
+back and verify consumers. The chart keeps the runtime ConfigMap on uninstall,
+but deleting its namespace or the ConfigMap destroys that state. Full product
+uninstall/reinstall still requires separate qualification.

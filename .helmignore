@@ -12,3 +12,10 @@ docs/
 *.tgz
 __pycache__/
 *.pyc
+
+api/
+cli/
+qa/
+delivery/
+research/
+routeros/

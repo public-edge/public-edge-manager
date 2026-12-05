@@ -1,5 +1,7 @@
 """Operational intent is validated before accessing the owner's API."""
 import argparse
+import datetime
+import json
 import io
 import unittest
 import urllib.error
@@ -48,3 +50,45 @@ class EdgeCLITest(unittest.TestCase):
         with patch.object(edgectl,'load_runtime',return_value=({'metadata':{'resourceVersion':'41'}},{})), patch.object(edgectl,'api',side_effect=conflict) as api:
             with self.assertRaises(urllib.error.HTTPError): edgectl.mutate(self.args())
         self.assertEqual(api.call_count,1)
+
+class RuntimeLifecycleTest(unittest.TestCase):
+    def test_backup_rejects_invalid_types_and_nonfinite_values(self):
+        for runtime in ({'services':{'app.example.':{'service':12}},'model':{},'routes':{}}, {'services':{},'model':{'capacityWeight':True},'routes':{}}, {'services':{},'model':{},'routes':{'app':[float('nan')]}}):
+            with self.subTest(runtime=runtime), self.assertRaises(ValueError):
+                edgectl.validate_document(runtime)
+
+    def test_reset_preview_is_read_only_and_apply_checks_uid_and_version(self):
+        obj={'metadata':{'uid':'owner','resourceVersion':'42'}}
+        runtime={'services':{},'model':{'capacityWeight':9},'routes':{}}
+        args=argparse.Namespace(command='runtime-reset',section='model',apply=False,expected_configmap_uid=None,expected_resource_version=None)
+        with patch.object(edgectl,'load_runtime',return_value=(obj,runtime)), patch.object(edgectl,'api') as api, redirect_stdout(io.StringIO()):
+            edgectl.runtime_change(args)
+            api.assert_not_called()
+            args.apply=True
+            with self.assertRaises(ValueError): edgectl.runtime_change(args)
+            args.expected_configmap_uid='owner';args.expected_resource_version='41'
+            with self.assertRaises(ValueError): edgectl.runtime_change(args)
+            api.assert_not_called()
+
+    def test_doctor_separates_stale_observation_from_transport(self):
+        status={'edges':[{'name':'old','status':{'observedAt':'2000-01-01T00:00:00Z','protocolProbes':{'https':{'reachable':True}}}},{'name':'fresh','status':{'observedAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'protocolProbes':{'https':{'reachable':False}}}}]}
+        with patch.object(edgectl,'status_document',return_value=status), redirect_stdout(io.StringIO()) as out:
+            edgectl.doctor(argparse.Namespace(max_age_seconds=90))
+        observations=json.loads(out.getvalue())['diagnostics']['observations']
+        self.assertEqual([x['observation'] for x in observations],['Stale','Fresh'])
+        self.assertFalse(observations[1]['transport']['https']['reachable'])
+
+    def test_restore_corrupt_backup_never_calls_api(self):
+        args=argparse.Namespace(command='runtime-restore',file='-',apply=False,expected_resource_version=None)
+        with patch.object(edgectl.sys,'stdin',io.StringIO('{broken')), patch.object(edgectl,'api') as api:
+            with self.assertRaises(ValueError): edgectl.runtime_change(args)
+            api.assert_not_called()
+
+    def test_export_only_runtime_and_identity(self):
+        obj={'metadata':{'uid':'owner','resourceVersion':'42'},'data':{'runtime.json':'{}','notRuntime':'excluded'}}
+        runtime={'services':{},'model':{},'routes':{}}
+        with patch.object(edgectl,'load_runtime',return_value=(obj,runtime)), patch.object(edgectl,'api') as api, redirect_stdout(io.StringIO()) as out:
+            edgectl.runtime_export(None)
+        api.assert_not_called()
+        self.assertEqual(set(json.loads(out.getvalue())),{'schemaVersion','target','runtime'})
+        self.assertNotIn('notRuntime',out.getvalue())

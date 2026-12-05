@@ -6,3 +6,6 @@ examples
 *.tgz
 __pycache__
 *.pyc
+
+**/target
+.git

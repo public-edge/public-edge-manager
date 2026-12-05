@@ -1,0 +1,38 @@
+{
+  "enabled": true,
+  "image": {
+    "repository": "ghcr.io/pillars-infra/public-edge-manager-api",
+    "digest": "",
+    "pullPolicy": "IfNotPresent"
+  },
+  "auth": {
+    "existingSecret": "",
+    "key": "auth.json"
+  },
+  "tls": {
+    "existingSecret": ""
+  },
+  "service": {
+    "type": "ClusterIP",
+    "port": 8443,
+    "nodePort": null
+  },
+  "target": {
+    "runtimeConfigMap": "public-edge-runtime"
+  },
+  "resources": {
+    "requests": {
+      "cpu": "25m",
+      "memory": "48Mi"
+    },
+    "limits": {
+      "cpu": "500m",
+      "memory": "128Mi"
+    }
+  },
+  "serviceAccount": {
+    "create": true,
+    "name": ""
+  },
+  "imagePullSecrets": []
+}

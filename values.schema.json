@@ -83,6 +83,8 @@
       "items": { "type": "string", "minLength": 1 }
     },
     "services": { "type": "object" },
+    "records": { "type": "object", "additionalProperties": false,
+      "properties": { "managedEmpty": { "type": "boolean" } } },
     "readinessGates": { "type": "object" },
     "bundlePublisher": {
       "type": "object",
@@ -414,7 +416,18 @@
   },
   "allOf": [
     {
-      "if": { "properties": { "enabled": { "const": true } } },
+      "if": { "required": ["records"], "properties": { "records": {
+        "required": ["managedEmpty"], "properties": { "managedEmpty": { "const": true } }
+      } } },
+      "then": { "properties": { "services": { "maxProperties": 0 } } }
+    },
+    {
+      "if": { "allOf": [
+        { "properties": { "enabled": { "const": true } } },
+        { "not": { "required": ["records"], "properties": { "records": {
+          "required": ["managedEmpty"], "properties": { "managedEmpty": { "const": true } }
+        } } } }
+      ] },
       "then": {
         "properties": {
           "services": { "minProperties": 1 }

@@ -1,0 +1,97 @@
+{{- if .Values.enabled }}
+{{- $name := printf "%s-publicedge-api" .Release.Name | trunc 63 | trimSuffix "-" }}
+{{- $sa := default $name .Values.serviceAccount.name }}
+{{- if not .Values.serviceAccount.create }}
+{{- $sa = required "serviceAccount.name is required for an externally owned identity" .Values.serviceAccount.name }}
+{{- end }}
+{{- if .Values.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: {{ $sa }}}
+automountServiceAccountToken: false
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ $name }}}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ .Values.target.runtimeConfigMap | quote }}]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ $name }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+subjects: [{kind: ServiceAccount, name: {{ $sa }}, namespace: {{ .Release.Namespace }}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: {{ $name }}}
+spec:
+  type: {{ .Values.service.type }}
+  selector: {app.kubernetes.io/name: {{ $name }}}
+  ports:
+    - {name: https, port: {{ .Values.service.port }}, targetPort: https{{ if and (eq .Values.service.type "NodePort") .Values.service.nodePort }}, nodePort: {{ .Values.service.nodePort }}{{ end }}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: {{ $name }}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate, rollingUpdate: null}
+  selector: {matchLabels: {app.kubernetes.io/name: {{ $name }}}}
+  template:
+    metadata: {labels: {app.kubernetes.io/name: {{ $name }}}}
+    spec:
+      serviceAccountName: {{ $sa }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ . | toJson }}
+      {{- end }}
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: api
+          image: "{{ .Values.image.repository }}@{{ required "image.digest is required" .Values.image.digest }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --listen
+            - 0.0.0.0:8443
+            - --tls-cert
+            - /tls/tls.crt
+            - --tls-key
+            - /tls/tls.key
+            - --auth-file
+            - /auth/auth.json
+            - --kubernetes-url
+            - https://kubernetes.default.svc:443
+            - --kubernetes-ca
+            - /var/run/pillars-kubernetes/ca.crt
+            - --serviceaccount-token-file
+            - /var/run/pillars-kubernetes/token
+            - --namespace
+            - {{ .Release.Namespace | quote }}
+            - --runtime-configmap
+            - {{ .Values.target.runtimeConfigMap | quote }}
+          ports: [{name: https, containerPort: 8443}]
+          readinessProbe: {httpGet: {scheme: HTTPS, path: /openapi.json, port: https}}
+          livenessProbe: {httpGet: {scheme: HTTPS, path: /openapi.json, port: https}, initialDelaySeconds: 5}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {{ .Values.resources | toYaml | nindent 12 }}
+          volumeMounts:
+            - {name: identity, mountPath: /var/run/pillars-kubernetes, readOnly: true}
+            - {name: auth, mountPath: /auth, readOnly: true}
+            - {name: tls, mountPath: /tls, readOnly: true}
+      volumes:
+        - name: identity
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              - configMap: {name: kube-root-ca.crt, items: [{key: ca.crt, path: ca.crt}]}
+        - name: auth
+          secret: {secretName: {{ required "auth.existingSecret is required" .Values.auth.existingSecret }}, defaultMode: 0440, items: [{key: {{ .Values.auth.key }}, path: auth.json}]}
+        - name: tls
+          secret: {secretName: {{ required "tls.existingSecret is required" .Values.tls.existingSecret }}, defaultMode: 0440, items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]}
+{{- end }}

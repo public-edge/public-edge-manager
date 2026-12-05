@@ -1,3 +1,7 @@
+#[path = "../../../delivery/kube_tls.rs"]
+mod kube_tls;
+#[path = "../../../delivery/tls.rs"]
+mod product_tls;
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::{header, HeaderMap, StatusCode},
@@ -14,11 +18,11 @@ use std::{
 };
 #[derive(Clone)]
 struct App {
-    http: reqwest::Client,
+    http: kube_tls::Client,
     kube: String,
     sa: String,
     resource: String,
-    auth: Value,
+    auth_file: String,
     plans: Arc<Mutex<BTreeMap<String, Value>>>,
 }
 #[derive(Debug)]
@@ -47,7 +51,13 @@ fn principal(a: &App, h: &HeaderMap, write: bool) -> Result<String> {
         .filter(|s| !s.is_empty() && s.len() <= 4096)
         .ok_or(error(StatusCode::UNAUTHORIZED, "unauthorized"))?;
     let digest = hash(token.as_bytes());
-    for entry in a.auth["tokens"]
+    let config = read_auth(&a.auth_file).map_err(|_| {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "auth_configuration_unavailable",
+        )
+    })?;
+    for entry in config["tokens"]
         .as_array()
         .ok_or(error(StatusCode::INTERNAL_SERVER_ERROR, "auth_config"))?
     {
@@ -78,6 +88,8 @@ impl App {
         })?;
         let mut r = self
             .http
+            .get()
+            .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "cluster_trust_unavailable"))?
             .request(
                 method,
                 format!(
@@ -462,18 +474,23 @@ async fn scalar() -> Response {
     )
         .into_response()
 }
-#[tokio::main]
-async fn main() {
-    if let Err(e) = run().await {
-        eprintln!("publicedge-api: {e}");
-        std::process::exit(1)
+fn read_auth(path: &str) -> std::result::Result<Value, String> {
+    // Kubernetes projected Secrets use symlinks and a readable fsGroup. Follow the
+    // current projection each request so revocations do not need a rollout.
+    let meta = std::fs::metadata(path).map_err(|_| "cannot read auth file")?;
+    if !meta.is_file() || meta.len() > LIMIT as u64 {
+        return Err("invalid auth file".into());
     }
-}
-async fn run() -> std::result::Result<(), String> {
-    let f = flags()?;
-    let opt = |k: &str| f.get(k).cloned().ok_or_else(|| format!("required {k}"));
-    let auth: Value = serde_json::from_slice(&private_file(&opt("--auth-file")?)?)
-        .map_err(|_| "invalid auth configuration")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o027 != 0 {
+            return Err("auth file must not be writable by group or accessible to others".into());
+        }
+    }
+    let auth: Value =
+        serde_json::from_slice(&std::fs::read(path).map_err(|_| "cannot read auth file")?)
+            .map_err(|_| "invalid auth configuration")?;
     let entries = auth["tokens"].as_array().ok_or("auth tokens required")?;
     if entries.is_empty()
         || entries.iter().any(|v| {
@@ -485,12 +502,22 @@ async fn run() -> std::result::Result<(), String> {
     {
         return Err("invalid auth entries".into());
     }
+    Ok(auth)
+}
+#[tokio::main]
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!("publicedge-api: {e}");
+        std::process::exit(1)
+    }
+}
+async fn run() -> std::result::Result<(), String> {
+    let f = flags()?;
+    let opt = |k: &str| f.get(k).cloned().ok_or_else(|| format!("required {k}"));
+    let auth_file = opt("--auth-file")?;
+    read_auth(&auth_file)?;
     let kube = opt("--kubernetes-url")?;
     endpoint(&kube)?;
-    let ca = reqwest::Certificate::from_pem(
-        &std::fs::read(opt("--kubernetes-ca")?).map_err(|_| "cannot read Kubernetes CA")?,
-    )
-    .map_err(|_| "invalid Kubernetes CA")?;
     let ns = opt("--namespace")?;
     let name = opt("--runtime-configmap")?;
     for s in [&ns, &name] {
@@ -503,19 +530,13 @@ async fn run() -> std::result::Result<(), String> {
             return Err("invalid namespace/ConfigMap".into());
         }
     }
-    let http = reqwest::Client::builder()
-        .add_root_certificate(ca)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(20))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .map_err(|_| "cannot initialize Kubernetes TLS client")?;
+    let http = kube_tls::Client::new(opt("--kubernetes-ca")?)?;
     let a = App {
         http,
         kube: kube.trim_end_matches('/').into(),
         sa: opt("--serviceaccount-token-file")?,
         resource: format!("/api/v1/namespaces/{ns}/configmaps/{name}"),
-        auth,
+        auth_file,
         plans: Arc::new(Mutex::new(BTreeMap::new())),
     };
     let app = Router::new()
@@ -535,16 +556,15 @@ async fn run() -> std::result::Result<(), String> {
         .route("/docs/assets/scalar-1.87.0.js", get(scalar))
         .layer(DefaultBodyLimit::max(LIMIT))
         .with_state(a);
-    let listener = tokio::net::TcpListener::bind(
+    product_tls::serve(
         f.get("--listen")
             .map(String::as_str)
             .unwrap_or("127.0.0.1:18080"),
+        f.get("--tls-cert").cloned(),
+        f.get("--tls-key").cloned(),
+        app,
     )
     .await
-    .map_err(|_| "cannot bind product API")?;
-    axum::serve(listener, app)
-        .await
-        .map_err(|_| "product API server stopped".into())
 }
 
 #[cfg(test)]
@@ -606,5 +626,31 @@ mod tests {
         assert_eq!(out["observed"]["revision"], Value::Null);
         assert_eq!(out["verification"]["state"], "not_run");
         assert_eq!(out["status"], "reconciling");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod delivery_auth_tests {
+    use super::*;
+    use std::os::unix::{fs::symlink, fs::PermissionsExt};
+    #[test]
+    fn projected_secret_rotation_and_permission_boundaries() {
+        let dir =
+            std::env::temp_dir().join(format!("publicedge-projection-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("auth.json");
+        let link = dir.join("projected-auth");
+        let config =
+            json!({"tokens":[{"subject":"fixture", "role":"operator", "sha256":"a".repeat(64)}]});
+        std::fs::write(&file, config.to_string()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o440)).unwrap();
+        symlink(&file, &link).unwrap();
+        assert!(read_auth(link.to_str().unwrap()).is_ok());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(read_auth(link.to_str().unwrap()).is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&file, b"{\"tokens\":[]}").unwrap();
+        assert!(read_auth(link.to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

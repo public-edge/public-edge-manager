@@ -40,6 +40,8 @@ class AuthorityTests(unittest.TestCase):
         authority.RECORDS_DIGEST = ""
         authority.RUNTIME_FILE = ""
         authority.RUNTIME_MODEL = {}
+        authority.EXPLICIT_SERVICE_WITHDRAWAL = False
+        authority.MANAGED_EMPTY = False
         authority.NAMESERVERS_FILE = ""
         authority.NAMESERVERS_DIGEST = ""
         authority.SERVICE_DEFINITIONS = {
@@ -171,6 +173,41 @@ class AuthorityTests(unittest.TestCase):
             stream.flush()
             self.assertFalse(authority.reload_records())
             self.assertIn("app.example.com.", authority.SERVICES)
+
+    def test_explicit_managed_idle_register_withdraw_and_restart(self):
+        with tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8") as records, tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8") as runtime:
+            authority.RECORDS_FILE, authority.RUNTIME_FILE = records.name, runtime.name
+            json.dump({"managedEmpty": True, "services": {}, "zones": ["product.invalid."], "externalRecords": {}}, records)
+            records.flush(); runtime.write('{}'); runtime.flush()
+            self.assertTrue(authority.reload_records())
+            self.assertEqual(authority.SERVICES, {})
+            self.assertTrue(authority.MANAGED_EMPTY)
+            runtime.seek(0); runtime.truncate()
+            json.dump({"services": {"app.product.invalid.": {"service":"app", "class":"web"}}}, runtime); runtime.flush()
+            self.assertTrue(authority.reload_records()); self.assertEqual(len(authority.SERVICES), 1)
+            runtime.seek(0); runtime.truncate(); runtime.write('{"services":{"app.product.invalid.":null}}'); runtime.flush()
+            self.assertTrue(authority.reload_records()); self.assertEqual(authority.SERVICES, {})
+            authority.RECORDS_DIGEST=""; authority.MANAGED_EMPTY=False
+            self.assertTrue(authority.reload_records()); self.assertEqual(authority.SERVICES, {})
+            self.assertTrue(authority.MANAGED_EMPTY)
+
+    def test_last_service_tombstone_withdraws_and_survives_reload(self):
+        with tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8") as records, tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8") as runtime:
+            authority.RECORDS_FILE, authority.RUNTIME_FILE = records.name, runtime.name
+            json.dump({"services": authority.SERVICE_DEFINITIONS, "zones": ["example.com."], "externalRecords": {}}, records)
+            json.dump({"services": {"app.example.com.": None}}, runtime)
+            records.flush(); runtime.flush()
+            self.assertTrue(authority.reload_records())
+            self.assertEqual(authority.SERVICES, {})
+            self.assertTrue(authority.EXPLICIT_SERVICE_WITHDRAWAL)
+            self.assertEqual(authority.AUTHORITY_ZONES, ["example.com."])
+            authority.RECORDS_DIGEST = ""  # process restart rereads the same durable intent
+            self.assertTrue(authority.reload_records())
+            self.assertEqual(authority.SERVICES, {})
+            runtime.seek(0); runtime.truncate(); runtime.write('{"services":{}}'); runtime.flush()
+            self.assertTrue(authority.reload_records())
+            self.assertIn("app.example.com.", authority.SERVICES)
+            self.assertFalse(authority.EXPLICIT_SERVICE_WITHDRAWAL)
 
     def test_runtime_overlay_registers_service_routes_and_model_without_git_values(self):
         with tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8") as records, \
@@ -532,12 +569,14 @@ class AuthorityTests(unittest.TestCase):
         self.assertFalse(authority.HEALTH["app"]["edge-a"]["ready"])
 
     def test_probe_all_bounds_parallel_workers(self):
+        authority.SERVICES = {f"service-{index}.example.com.": f"service-{index}" for index in range(20)}
         authority.CANDIDATES[:] = [{
             "id": "edge-a", "probes": {
                 f"service-{index}": f"https://service-{index}.example.com/healthz"
                 for index in range(20)
             },
         }]
+        authority.CANDIDATES[0]["probes"]["withdrawn"] = "https://withdrawn.invalid/"
         submitted = []
 
         class Future:

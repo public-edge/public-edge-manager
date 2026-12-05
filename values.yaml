@@ -16,6 +16,9 @@ api:
 
 nameservers: []
 services: {}
+# Explicitly allow a zero-service product installation; daily APIs own overlays.
+records:
+  managedEmpty: false
 readinessGates: {}
 
 discovery:
@@ -252,3 +255,6 @@ federation:
   clusterRef: ""
   # Existing local Services only. AmongCluster owns their signed publication.
   sourceServices: []
+
+publicedge-api:
+  enabled: false

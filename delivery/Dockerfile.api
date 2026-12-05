@@ -1,0 +1,17 @@
+FROM rust:1.91-alpine@sha256:45c1c35cd364b8055e9e86f8ecd3e8c874b2dcb658d8a4f94b5d111aa0d651a2 AS build
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/api/publicedge-management/target \
+    cargo build --manifest-path api/publicedge-management/Cargo.toml --locked --release \
+    && mkdir -p /out && cp api/publicedge-management/target/release/publicedge-api api/publicedge-management/target/release/edgectl-http /out/
+FROM scratch
+ARG REVISION=unknown
+LABEL org.opencontainers.image.source="https://github.com/pillars-infra/public-edge-manager" org.opencontainers.image.licenses="Apache-2.0" org.opencontainers.image.revision="${REVISION}"
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build /out/publicedge-api /usr/local/bin/publicedge-api
+COPY --from=build /out/edgectl-http /usr/local/bin/edgectl-http
+COPY --from=build /src/LICENSE /usr/share/licenses/pillars/LICENSE
+COPY --from=build /src/api/docs/SCALAR-LICENSE /usr/share/licenses/scalar/LICENSE
+USER 65532:65532
+EXPOSE 8443
+ENTRYPOINT ["/usr/local/bin/publicedge-api"]
