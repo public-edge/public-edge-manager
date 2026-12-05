@@ -29,6 +29,10 @@ The JSON response contains:
 - `edges`: derived `PublicEdge` specifications and status;
 - `gateways`: labelled public-edge Gateways and their current conditions.
 
+If Gateway API is not installed, status still returns runtime and PublicEdge data
+with the unavailable Gateway resource listed in `unavailableResources`. Permission
+errors are reported as errors, rather than as an empty healthy result.
+
 Run this before and after every mutation. A successful ConfigMap write does not
 by itself prove that a service is externally reachable.
 
@@ -53,6 +57,10 @@ The domain is normalized to lower case with a trailing dot. `--class` defaults
 to `web`, `--probe-path` defaults to `/`, and an omitted
 `--accepted-statuses` uses the controller's default success policy.
 
+Invalid DNS names, probe paths, probe hostnames and HTTP status codes are rejected
+before state is changed. A resourceVersion conflict fails without overwriting
+another operator; inspect status and retry the intended change.
+
 Remove the runtime registration:
 
 ```sh
@@ -70,8 +78,9 @@ $EDGECLI model-set latencyPenaltyCap 40
 $EDGECLI model-unset latencyPenaltyCap
 ```
 
-The value is parsed as JSON when possible, so `12`, `true`, arrays, and objects
-are stored as their JSON types. The current authority reads these runtime keys:
+Only the model keys below are accepted. Values must be nonnegative JSON integers;
+`latencyDivisorMs` must be positive. Booleans, objects, strings and unknown keys
+are rejected before any Kubernetes request. The current authority reads these keys:
 
 | Key | Default | Effect |
 | --- | ---: | --- |
@@ -129,3 +138,8 @@ its Kubernetes ServiceAccount token and CA bundle.
 5. Undo an unsuccessful experiment with the matching `delete` or `unset`
    command.
 6. Reconcile successful long-lived changes into GitOps values.
+
+Existing images that do not include the console-script entry point can run the
+same CLI as `python3 -m public_edge_manager.edgectl` inside the CLI pod. New images
+include the `edgectl` command directly. This does not add local kubeconfig support;
+cluster operations still run using the dedicated least-privilege ServiceAccount.

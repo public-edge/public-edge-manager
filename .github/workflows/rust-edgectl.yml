@@ -1,0 +1,23 @@
+name: Rust edgectl
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  native-client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install reviewed Rust toolchain
+        run: rustup toolchain install 1.93.1 --profile minimal --no-self-update
+      - name: Locked tests and native binary
+        working-directory: cli/edgectl
+        run: |
+          cargo +1.93.1 test --locked
+          cargo +1.93.1 build --release --locked
+          python3 tests/transport.py target/release/edgectl
+          target/release/edgectl --help

@@ -6,3 +6,6 @@ dist/
 build/
 *.egg-info/
 *.tgz
+
+# Native CLI build outputs
+cli/edgectl/target/

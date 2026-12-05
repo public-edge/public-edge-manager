@@ -24,6 +24,9 @@ jobs:
           version: "0.7.8"
       - name: Verify dependency lock files
         run: |
+          # Preserve reviewed versions while checking input compatibility and hashes.
+          cp requirements-runtime.lock /tmp/requirements-runtime.lock
+          cp requirements-test.lock /tmp/requirements-test.lock
           uv pip compile --python-version 3.12 --universal --generate-hashes \
             --custom-compile-command 'uv pip compile requirements-runtime.in --python-version 3.12 --universal --generate-hashes --output-file requirements-runtime.lock' \
             requirements-runtime.in --output-file /tmp/requirements-runtime.lock
@@ -90,6 +93,7 @@ jobs:
           version: "0.7.8"
       - name: Verify research dependency lock
         run: |
+          cp requirements-research.lock /tmp/requirements-research.lock
           uv pip compile --python-version 3.12 --universal --generate-hashes \
             --custom-compile-command 'uv pip compile requirements-research.in --python-version 3.12 --universal --generate-hashes --output-file requirements-research.lock' \
             requirements-research.in --output-file /tmp/requirements-research.lock

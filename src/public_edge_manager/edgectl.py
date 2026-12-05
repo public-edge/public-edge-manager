@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import ssl
 import time
 import urllib.error
@@ -56,7 +57,45 @@ def json_value(value):
         return value
 
 
+MODEL_KEYS = {"capacityWeight", "localAreaBonus", "priorityWeight", "latencyDivisorMs", "latencyPenaltyCap", "localNodeBonus"}
+
+
+def dns_name(value):
+    name = value.rstrip(".").lower()
+    if len(name) > 253 or not name or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in name.split(".")):
+        raise ValueError("expected a valid DNS hostname")
+    return name
+
+
+def validate(args):
+    """Reject invalid operational intent before fetching or changing cluster state."""
+    if args.command in ("service-register", "service-delete"):
+        dns_name(args.domain)
+    if args.command == "service-register":
+        if not args.service.strip() or not args.service_class.strip():
+            raise ValueError("service and class must not be empty")
+        if not args.probe_path.startswith("/") or any(c in args.probe_path for c in "\r\n"):
+            raise ValueError("probe path must start with / and contain no line breaks")
+        if args.probe_host:
+            dns_name(args.probe_host)
+        if args.accepted_statuses:
+            try:
+                statuses = [int(value) for value in args.accepted_statuses.split(",")]
+            except ValueError as exc:
+                raise ValueError("accepted statuses must be comma-separated HTTP codes") from exc
+            if any(value < 100 or value > 599 for value in statuses):
+                raise ValueError("accepted statuses must be HTTP codes from 100 to 599")
+    if args.command in ("model-set", "model-unset"):
+        if args.key not in MODEL_KEYS:
+            raise ValueError("unknown runtime model key")
+        if args.command == "model-set":
+            value = json_value(args.value)
+            if type(value) is not int or value < 0 or (args.key == "latencyDivisorMs" and value == 0):
+                raise ValueError("runtime model value must be a nonnegative integer (latencyDivisorMs must be positive)")
+
+
 def mutate(args):
+    validate(args)
     obj, document = load_runtime()
     document.setdefault("services", {})
     document.setdefault("model", {})
@@ -88,9 +127,17 @@ def status(_args):
     gateway_path = "/apis/gateway.networking.k8s.io/v1/gateways"
     if GATEWAY_NAMESPACE:
         gateway_path = f"/apis/gateway.networking.k8s.io/v1/namespaces/{GATEWAY_NAMESPACE}/gateways"
-    gateways = api(gateway_path).get("items", [])
+    unavailable = []
+    try:
+        gateways = api(gateway_path).get("items", [])
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        gateways = []
+        unavailable.append("gateway.networking.k8s.io/v1/gateways")
     output = {
         "runtime": runtime,
+        "unavailableResources": unavailable,
         "edges": [{"name": item["metadata"]["name"], "spec": item.get("spec", {}),
                    "status": item.get("status", {})} for item in edges],
         "gateways": [{"namespace": item["metadata"]["namespace"], "name": item["metadata"]["name"],
@@ -116,7 +163,12 @@ def main():
     route_delete = sub.add_parser("route-delete"); route_delete.add_argument("service")
     sub.add_parser("status")
     args = parser.parse_args()
-    status(args) if args.command == "status" else mutate(args)
+    try:
+        status(args) if args.command == "status" else mutate(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    except urllib.error.HTTPError as exc:
+        parser.exit(1, f"edgectl: Kubernetes API returned HTTP {exc.code}; state was not confirmed\n")
 
 
 if __name__ == "__main__":
